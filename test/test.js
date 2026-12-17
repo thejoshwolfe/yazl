@@ -350,6 +350,49 @@ var weirdChars = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕�
   if (!gotError) throw new Error("expected error for adding after calling end()");
 })();
 
+// Large file comments fill two 64 KiB central directory blocks and leave one record over.
+(function() {
+  var zipfile = new yazl.ZipFile();
+  var options = {compress: false, fileComment: bufferFrom(new Array(32769).join("x"))};
+  var names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+  names.forEach(function(name, i) {
+    zipfile.addBuffer(bufferFrom(name), name, options);
+    if (i > 0 && zipfile.entries[i - 1] !== null) throw new Error("completed entry was retained");
+  });
+  zipfile.end({forceZip64Format: true}, function(calculatedTotalSize) {
+    zipfile.outputStream.pipe(new BufferList(function(err, data) {
+      if (err) throw err;
+      if (data.length !== calculatedTotalSize) throw new Error("calculatedTotalSize prediction is wrong");
+      yauzl.fromBuffer(data, function(err, reader) {
+        if (err) throw err;
+        var index = 0;
+        reader.on("entry", function(entry) {
+          if (entry.fileName !== names[index++]) throw new Error("unexpected entry: " + entry.fileName);
+        });
+        reader.on("end", function() {
+          if (index !== names.length) throw new Error("missing entries");
+          console.log("central directory order and ZIP64 size: pass");
+        });
+      });
+    }));
+  });
+})();
+
+// The lazy stream opens only after the compressed entry has finished.
+(function() {
+  var zipfile = new yazl.ZipFile();
+  zipfile.outputStream.resume();
+  zipfile.addBuffer(bufferFrom("compressed"), "first.txt");
+  zipfile.addReadStreamLazy("last.txt", {compress: false, size: 1}, function(cb) {
+    if (zipfile.entries[0] !== null) throw new Error("compressed entry was retained");
+    zipfile.end(function(calculatedTotalSize) {
+      if (calculatedTotalSize !== -1) throw new Error("expected unknown size after compression");
+      console.log("completed compressed entry: pass");
+    });
+    cb(null, new BufferList().append(bufferFrom("x")));
+  });
+})();
+
 function bufferFrom(something, encoding) {
   bufferFrom = modern;
   try {
