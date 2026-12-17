@@ -14,6 +14,14 @@ util.inherits(ZipFile, EventEmitter);
 function ZipFile() {
   this.outputStream = new PassThrough();
   this.entries = [];
+  this.pumpScheduled = false;
+  this.completedEntries = 0;
+  this.directoryBlocks = [];
+  this.directoryRecords = [];
+  this.pendingBytes = 0;
+  this.directorySize = 0;
+  this.completedLocalSize = 0;
+  this.hasCompression = false;
   this.outputStreamCursor = 0;
   this.ended = false; // .end() sets this
   this.allDone = false; // set when we've written the last bytes
@@ -107,9 +115,11 @@ ZipFile.prototype.addBuffer = function(buffer, metadataPath, options) {
 
       // don't call pumpEntries() recursively.
       // (also, don't call process.nextTick recursively.)
-      setImmediate(function() {
-        pumpEntries(self);
-      });
+      // One wakeup is enough, even if the caller adds many buffers in a loop.
+      if (!self.pumpScheduled) {
+        self.pumpScheduled = true;
+        setImmediate(resumePump, self);
+      }
     });
     pumpEntries(self);
   }
@@ -203,6 +213,11 @@ function determineCompressionLevel(options) {
   return 6;
 }
 
+function resumePump(self) {
+  self.pumpScheduled = false;
+  pumpEntries(self);
+}
+
 function pumpEntries(self) {
   if (self.allDone || self.errored) return;
   // first check if calculatedTotalSize is finally known
@@ -218,9 +233,12 @@ function pumpEntries(self) {
   // pump entries
   var entry = getFirstNotDoneEntry();
   function getFirstNotDoneEntry() {
-    for (var i = 0; i < self.entries.length; i++) {
-      var entry = self.entries[i];
+    while (self.completedEntries < self.entries.length) {
+      var entry = self.entries[self.completedEntries];
       if (entry.state < Entry.FILE_DATA_DONE) return entry;
+      // Preserve entries.length for the end of central directory records.
+      saveDirectoryRecord(self, entry);
+      self.entries[self.completedEntries++] = null;
     }
     return null;
   }
@@ -238,10 +256,10 @@ function pumpEntries(self) {
     if (self.ended) {
       // head for the exit
       self.offsetOfStartOfCentralDirectory = self.outputStreamCursor;
-      self.entries.forEach(function(entry) {
-        var centralDirectoryRecord = entry.getCentralDirectoryRecord();
-        writeToOutputStream(self, centralDirectoryRecord);
-      });
+      self.directoryBlocks.forEach(function(block) { writeToOutputStream(self, block); });
+      self.directoryRecords.forEach(function(record) { writeToOutputStream(self, record); });
+      self.directoryBlocks = [];
+      self.directoryRecords = [];
       writeToOutputStream(self, getEndOfCentralDirectoryRecord(self));
       self.outputStream.end();
       self.allDone = true;
@@ -249,10 +267,29 @@ function pumpEntries(self) {
   }
 }
 
+// Once the CRC, sizes and offset are final, we only need the encoded record.
+// Combine records in blocks to avoid retaining a Buffer object per entry.
+function saveDirectoryRecord(self, entry) {
+  var record = entry.getCentralDirectoryRecord();
+  self.directoryRecords.push(record);
+  self.pendingBytes += record.length;
+  self.directorySize += record.length;
+  if (self.pendingBytes >= 64 * 1024) {
+    self.directoryBlocks.push(Buffer.concat(self.directoryRecords, self.pendingBytes));
+    self.directoryRecords = [];
+    self.pendingBytes = 0;
+  }
+  self.completedLocalSize = self.outputStreamCursor;
+  if (entry.compressionLevel !== 0) self.hasCompression = true;
+}
+
 function calculateTotalSize(self) {
-  var pretendOutputCursor = 0;
-  var centralDirectorySize = 0;
-  for (var i = 0; i < self.entries.length; i++) {
+  // Start after the entries already serialized, preserving the -1 result
+  // for compressed input even if it finished before end() was called.
+  if (self.hasCompression) return -1;
+  var pretendOutputCursor = self.completedLocalSize;
+  var centralDirectorySize = self.directorySize;
+  for (var i = self.completedEntries; i < self.entries.length; i++) {
     var entry = self.entries[i];
     // compression is too hard to predict
     if (entry.compressionLevel !== 0) return -1;
