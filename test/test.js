@@ -1,4 +1,5 @@
 var fs = require("fs");
+var PassThrough = require("stream").PassThrough;
 var yazl = require("../");
 var yauzl = require("yauzl");
 var BufferList = require("./bl-minimal.js");
@@ -348,6 +349,40 @@ var weirdChars = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕�
     gotError = true;
   }
   if (!gotError) throw new Error("expected error for adding after calling end()");
+})();
+
+// Test:
+//  * the CRC-32 in the central directory is correct for addBuffer and addReadStream.
+//  * the CRC-32 is carried across chunks of a read stream.
+(function() {
+  // The standard CRC-32 check value.
+  var contents = "123456789";
+  var expectedCrc32 = 0xcbf43926;
+
+  var zipfile = new yazl.ZipFile();
+  zipfile.addBuffer(bufferFrom(contents), "buffer.txt");
+  var readStream = new PassThrough();
+  zipfile.addReadStream(readStream, "stream.txt");
+  readStream.write(bufferFrom(contents.slice(0, 4)));
+  readStream.end(bufferFrom(contents.slice(4)));
+  zipfile.addBuffer(bufferFrom(""), "empty.txt");
+  zipfile.end();
+  zipfile.outputStream.pipe(new BufferList(function(err, data) {
+    if (err) throw err;
+    yauzl.fromBuffer(data, function(err, zipfile) {
+      if (err) throw err;
+      var entryNames = ["buffer.txt", "stream.txt", "empty.txt"];
+      zipfile.on("entry", function(entry) {
+        var expectedName = entryNames.shift();
+        if (entry.fileName !== expectedName) throw new Error("expected " + expectedName + ". found: " + entry.fileName);
+        var expected = entry.fileName === "empty.txt" ? 0 : expectedCrc32;
+        if (entry.crc32 !== expected) throw new Error(entry.fileName + ": expected crc32 " + expected + ". found: " + entry.crc32);
+      });
+      zipfile.on("end", function() {
+        if (entryNames.length === 0) console.log("crc32: pass");
+      });
+    });
+  }));
 })();
 
 function bufferFrom(something, encoding) {
