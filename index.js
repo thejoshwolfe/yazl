@@ -5,7 +5,8 @@ var zlib = require("zlib");
 var util = require("util");
 var EventEmitter = require("events").EventEmitter;
 var errorMonitor = require("events").errorMonitor;
-var crc32 = require("buffer-crc32");
+// zlib.crc32 was added in Node v20.15.0 and v22.2.0.
+var crc32 = typeof zlib.crc32 === "function" ? zlib.crc32 : require("buffer-crc32").unsigned;
 
 exports.ZipFile = ZipFile;
 exports.dateToDosDateTime = dateToDosDateTime;
@@ -88,7 +89,7 @@ ZipFile.prototype.addBuffer = function(buffer, metadataPath, options) {
   if (shouldIgnoreAdding(self)) return;
   var entry = new Entry(metadataPath, false, options);
   entry.uncompressedSize = buffer.length;
-  entry.crc32 = crc32.unsigned(buffer);
+  entry.crc32 = crc32(buffer);
   entry.crcAndFileSizeKnown = true;
   self.entries.push(entry);
   if (entry.compressionLevel === 0) {
@@ -740,7 +741,7 @@ function Crc32Watcher(options) {
   this.crc32 = 0;
 }
 Crc32Watcher.prototype._transform = function(chunk, encoding, cb) {
-  this.crc32 = crc32.unsigned(chunk, this.crc32);
+  this.crc32 = crc32(chunk, this.crc32);
   cb(null, chunk);
 };
 
